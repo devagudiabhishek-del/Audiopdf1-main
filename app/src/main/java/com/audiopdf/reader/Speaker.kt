@@ -26,24 +26,18 @@ import kotlin.math.abs
 /** Voice ids match the speaker order in kokoro-en-v0_19. -1 means the phone's own voice. */
 val VOICES: List<Pair<String, Int>> = listOf(
     "Phone voice" to -1,
-    "Adam (US male)" to 5,
-    "Michael (US male)" to 6,
-    "Default (US female)" to 0,
-    "Bella (US female)" to 1,
-    "Nicole (US female)" to 2,
-    "Sarah (US female)" to 3,
-    "Sky (US female)" to 4,
-    "Emma (UK female)" to 7,
-    "Isabella (UK female)" to 8,
-    "George (UK male)" to 9,
-    "Lewis (UK male)" to 10
+    "Adam (US male)" to 5
 )
 
 const val DEFAULT_VOICE = 5
 
-private class Clip(val index: Int, val audio: GeneratedAudio?)
+/** One piece of finished sound. `last` marks the end of the document. */
+private class Clip(val index: Int, val pcm: ShortArray?, val last: Boolean = false)
 
-private const val MAX_CHUNK = 90
+/** Saved audio is always made at this rate. */
+private const val SAVED_RATE = 24000
+
+private const val MAX_CHUNK = 160
 
 /** Breaks a paragraph into short pieces so the voice can start each one quickly. */
 private fun chunks(text: String): List<String> {
@@ -93,6 +87,16 @@ class Speaker(
     @Volatile private var speechRate = 1.0f
     @Volatile private var voice = DEFAULT_VOICE
     private var neuralFailed = false
+    private val cache = AudioCache(appContext)
+    private var documentKey = ""
+    @Volatile private var sampleRate = SAVED_RATE
+    @Volatile private var liveTrack: AudioTrack? = null
+    private val prepareToken = AtomicInteger(0)
+    @Volatile var preparing: Boolean = false
+        private set
+
+    /** Progress of "Smooth play" getting the first page ready: (active, percent). */
+    var onPageProgress: ((active: Boolean, percent: Int) -> Unit)? = null
 
     // Every start or stop bumps the token, which tells older worker threads to quit.
     private val token = AtomicInteger(0)
@@ -102,7 +106,7 @@ class Speaker(
 
     var index: Int = 0
         private set
-    var playing: Boolean = false
+    @Volatile var playing: Boolean = false
         private set
 
     private var tts: TextToSpeech? = null
@@ -151,8 +155,9 @@ class Speaker(
         }
     }
 
-    fun load(list: List<Sentence>, initialIndex: Int = 0) {
+    fun load(list: List<Sentence>, initialIndex: Int = 0, document: String = "") {
         stop()
+        documentKey = document
         sentences = list
         index = if (list.isEmpty()) 0 else initialIndex.coerceIn(list.indices)
         onStateChanged(index, false)
@@ -180,17 +185,23 @@ class Speaker(
     fun setSpeechRate(rate: Float) {
         speechRate = rate.coerceIn(0.5f, 2.0f)
         tts?.setSpeechRate(speechRate)
+        // Saved and live audio are both made at normal speed, so the player does the speeding up.
+        liveTrack?.let { track ->
+            try { track.playbackParams = track.playbackParams.setSpeed(speechRate) } catch (_: Exception) {}
+        }
     }
 
     fun setVoice(id: Int) {
         if (id == voice && !neuralFailed) return
         voice = id
         neuralFailed = false
+        cancelPrepare()
         if (playing) speakCurrent()
     }
 
     fun stop() {
         token.incrementAndGet()
+        onPageProgress?.invoke(false, 0)
         pendingPlay = false
         playing = false
         tts?.stop()
@@ -199,6 +210,7 @@ class Speaker(
 
     fun release() {
         stop()
+        cancelPrepare()
         tts?.shutdown()
         tts = null
         // Wait off the main thread for any sentence still being generated.
@@ -213,6 +225,7 @@ class Speaker(
 
     private fun speakCurrent() {
         val run = token.incrementAndGet()
+        onPageProgress?.invoke(false, 0)
         tts?.stop()
         if (usingNeural) speakWithKokoro(run) else speakWithPhone()
     }
@@ -220,11 +233,14 @@ class Speaker(
     private val prefs = appContext.getSharedPreferences("audiopdf_prefs", Context.MODE_PRIVATE)
 
     /** Applies the two "skip" switches to what is spoken. The screen text is unchanged. */
-    private fun spoken(text: String): String {
-        if (prefs.getBoolean("skip_captions", false) &&
+    private fun currentVariant() =
+        AudioVariant(voice, prefs.getBoolean("skip_captions", false), prefs.getBoolean("skip_numbers", false))
+
+    private fun spoken(text: String, variant: AudioVariant = currentVariant()): String {
+        if (variant.skipCaptions &&
             Regex("^\\s*(figure|fig\\.|table)\\s*\\d+", RegexOption.IGNORE_CASE).containsMatchIn(text)
         ) return ""
-        if (!prefs.getBoolean("skip_numbers", false)) return text
+        if (!variant.skipNumbers) return text
         return text.replace(Regex("^\\s*(\\[\\d+\\]|\\(\\d+\\)|\\d+(\\.\\d+)*[.)])\\s+"), "")
     }
 
@@ -243,43 +259,117 @@ class Speaker(
     private fun speakWithKokoro(run: Int) {
         val list = sentences
         val start = index
-        val queue = ArrayBlockingQueue<Clip>(4)
+        val variant = currentVariant()
+        val folder = if (documentKey.isNotEmpty()) cache.folder(documentKey, variant) else null
+        val smooth = prefs.getBoolean("smooth_play", false)
+        val queue = ArrayBlockingQueue<Clip>(48)
+        val madeUpTo = AtomicInteger(-1) // last paragraph whose sound is ready
         fun stale() = token.get() != run
 
-        // Producer: generates a few pieces ahead to shorten pauses.
+        // Producer: uses saved sound when there is some, otherwise makes it and saves it.
         thread {
             try {
                 fun send(clip: Clip) {
                     while (!stale() && !queue.offer(clip, 100, TimeUnit.MILLISECONDS)) Unit
                 }
                 for (i in start until list.size) {
-                    for (piece in chunks(spoken(list[i].text))) {
-                        val audio = synchronized(engineLock) {
-                            if (stale() || released) null
-                            else loadEngine().generate(piece, voice, speechRate)
-                        } ?: return@thread
-                        send(Clip(i, audio))
+                    if (stale()) return@thread
+                    val saved = folder?.let { cache.read(it, i) }
+                    if (saved != null) {
+                        if (saved.isNotEmpty()) send(Clip(i, saved))
+                    } else {
+                        val finished = makeParagraph(i, list[i].text, variant, folder, false, { stale() }) { send(Clip(i, it)) }
+                        if (!finished) return@thread
                     }
+                    madeUpTo.set(i)
                 }
-                send(Clip(-1, null)) // end of document
+                madeUpTo.set(Int.MAX_VALUE)
+                send(Clip(-1, null, true)) // end of document
             } catch (e: Throwable) {
                 fallBack(run, e)
             }
         }
 
-        // Consumer: plays the sentences and moves the highlight.
+        // Consumer: feeds one continuous audio stream and moves the highlight as each piece is heard.
         thread {
+            var track: AudioTrack? = null
             try {
-                while (!stale()) {
-                    val clip = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
-                    val audio = clip.audio ?: break
-                    mainHandler.post {
-                        if (!stale() && index != clip.index) {
-                            index = clip.index
-                            onStateChanged(index, true)
+                if (smooth && list.isNotEmpty()) {
+                    // "Smooth play": get the first page ready before starting.
+                    val gate = pageEnd(list, start)
+                    val totalChars = (start..gate).sumOf { list[it].text.length }.coerceAtLeast(1)
+                    var shown = -1
+                    while (!stale() && madeUpTo.get() < gate && queue.remainingCapacity() > 0) {
+                        val upTo = madeUpTo.get().coerceAtMost(gate)
+                        val madeChars = if (upTo < start) 0 else (start..upTo).sumOf { list[it].text.length }
+                        val percent = (madeChars * 100 / totalChars).coerceIn(0, 99)
+                        if (percent != shown) {
+                            shown = percent
+                            mainHandler.post { if (!stale()) onPageProgress?.invoke(true, percent) }
+                        }
+                        Thread.sleep(100)
+                    }
+                    mainHandler.post { if (!stale()) onPageProgress?.invoke(false, 0) }
+                }
+
+                val marks = ArrayDeque<Pair<Long, Int>>() // first frame of a piece, sentence index
+                var written = 0L
+                var rate = sampleRate
+                var lastPitch = Float.NaN
+                var lastSpeed = Float.NaN
+
+                fun heard(): Long = (track?.playbackHeadPosition ?: 0).toLong() and 0xFFFFFFFFL
+                fun moveHighlight() {
+                    if (track == null) return
+                    val head = heard()
+                    while (marks.isNotEmpty() && marks.first().first <= head) {
+                        val idx = marks.removeFirst().second
+                        mainHandler.post {
+                            if (!stale() && index != idx) {
+                                index = idx
+                                onStateChanged(index, true)
+                            }
                         }
                     }
-                    play(audio, run)
+                }
+
+                while (!stale()) {
+                    val clip = queue.poll(100, TimeUnit.MILLISECONDS)
+                    if (clip == null) {
+                        moveHighlight()
+                        continue
+                    }
+                    if (clip.last) break
+                    marks.addLast(written to clip.index)
+                    val pcm = clip.pcm ?: continue
+                    val t = track ?: createTrack(sampleRate).also {
+                        track = it
+                        liveTrack = it
+                        rate = sampleRate
+                        it.play()
+                    }
+                    val pitch = prefs.getFloat("pitch", 1f)
+                    val speed = speechRate
+                    if (pitch != lastPitch || speed != lastSpeed) {
+                        t.playbackParams = t.playbackParams.setPitch(pitch).setSpeed(speed)
+                        lastPitch = pitch
+                        lastSpeed = speed
+                    }
+                    var offset = 0
+                    while (offset < pcm.size && !stale()) {
+                        val result = t.write(pcm, offset, minOf(2400, pcm.size - offset))
+                        if (result < 0) throw IllegalStateException("Audio write failed ($result)")
+                        if (result == 0) Thread.sleep(5)
+                        offset += result
+                        moveHighlight()
+                    }
+                    written += pcm.size
+                }
+                // Let the last piece finish playing.
+                val deadline = System.currentTimeMillis() + (written - heard()).coerceAtLeast(0) * 1000L / rate * 2 + 1500L
+                while (!stale() && heard() < written && System.currentTimeMillis() < deadline) {
+                    moveHighlight()
+                    Thread.sleep(20)
                 }
                 mainHandler.post {
                     if (!stale()) {
@@ -289,20 +379,152 @@ class Speaker(
                 }
             } catch (e: Throwable) {
                 fallBack(run, e)
+            } finally {
+                liveTrack = null
+                try { track?.stop() } catch (_: Throwable) {}
+                track?.release()
             }
         }
     }
 
-    private fun play(audio: GeneratedAudio, run: Int) {
-        val all = audio.samples
-        // Cut the silence at both ends, keeping a short natural pause.
-        val first = all.indexOfFirst { abs(it) > 0.01f }
-        if (first < 0 || token.get() != run) return
-        val last = all.indexOfLast { abs(it) > 0.01f }
-        val pad = audio.sampleRate / 12
-        val samples = all.copyOfRange(maxOf(0, first - pad / 2), minOf(all.size, last + pad))
-        val pcm = ShortArray(samples.size) { (samples[it].coerceIn(-1f, 1f) * 32767).toInt().toShort() }
-        val track = AudioTrack.Builder()
+    /** The last paragraph on the same page, or about a page of text for documents without pages. */
+    private fun pageEnd(list: List<Sentence>, from: Int): Int {
+        val page = list[from].page
+        var end = from
+        if (page > 0) {
+            while (end + 1 < list.size && list[end + 1].page == page) end++
+        } else {
+            var chars = list[from].text.length
+            while (chars < 3000 && end + 1 < list.size) {
+                end++
+                chars += list[end].text.length
+            }
+        }
+        return end
+    }
+
+    /**
+     * Makes the sound for one paragraph at normal speed, hands each piece to [onPiece] and saves
+     * the whole paragraph. Returns false if it was stopped before finishing.
+     */
+    private fun makeParagraph(
+        index: Int,
+        text: String,
+        variant: AudioVariant,
+        folder: File?,
+        yieldToPlayback: Boolean,
+        stale: () -> Boolean,
+        charsDone: (Int) -> Unit = {},
+        onPiece: (ShortArray) -> Unit
+    ): Boolean {
+        val collected = ArrayList<ShortArray>()
+        var saveable = folder != null
+        var chars = 0
+        for (piece in chunks(spoken(text, variant))) {
+            // Listening comes first: preparing waits while something is playing.
+            while (yieldToPlayback && playing && !stale()) Thread.sleep(300)
+            val audio = synchronized(engineLock) {
+                if (stale() || released) null
+                else loadEngine().generate(piece, variant.voice, 1.0f)
+            } ?: return false
+            sampleRate = audio.sampleRate
+            if (audio.sampleRate != SAVED_RATE) saveable = false
+            chars += piece.length
+            charsDone(chars)
+            val pcm = toPcm(audio) ?: continue
+            collected.add(pcm)
+            onPiece(pcm)
+        }
+        if (saveable && folder != null) {
+            val all = ShortArray(collected.sumOf { it.size })
+            var at = 0
+            for (part in collected) {
+                part.copyInto(all, at)
+                at += part.size
+            }
+            cache.write(folder, index, all)
+        }
+        return true
+    }
+
+    /** Makes and saves the sound for the whole document in the background. */
+    fun startPreparing(
+        list: List<Sentence>,
+        document: String,
+        onProgress: (done: Int, total: Int) -> Unit,
+        onFinished: (completed: Boolean) -> Unit
+    ): Boolean {
+        if (list.isEmpty() || document.isEmpty() || !usingNeural) return false
+        val variant = currentVariant()
+        val folder = cache.folder(document, variant)
+        val run = prepareToken.incrementAndGet()
+        preparing = true
+        thread {
+            var completed = false
+            try {
+                fun cancelled() = prepareToken.get() != run || released
+                fun report(done: Int, total: Int) {
+                    mainHandler.post { if (prepareToken.get() == run) onProgress(done, total) }
+                }
+                // Progress counts letters, not paragraphs, so it moves even inside a long paragraph.
+                val lengths = IntArray(list.size) { spoken(list[it].text, variant).length }
+                val total = lengths.sum().coerceAtLeast(1)
+                val counted = BooleanArray(list.size) { cache.has(folder, it) }
+                var base = (0 until list.size).sumOf { if (counted[it]) lengths[it] else 0 }
+                report(base, total)
+                for (i in list.indices) {
+                    if (cancelled()) return@thread
+                    if (cache.has(folder, i)) {
+                        if (!counted[i]) {
+                            counted[i] = true
+                            base += lengths[i]
+                        }
+                        continue
+                    }
+                    val finished = makeParagraph(
+                        i, list[i].text, variant, folder, true, { cancelled() },
+                        charsDone = { c -> report(base + c.coerceAtMost(lengths[i]), total) }
+                    ) { }
+                    if (!finished) return@thread
+                    counted[i] = true
+                    base += lengths[i]
+                    report(base, total)
+                }
+                completed = true
+            } catch (e: Throwable) {
+                mainHandler.post {
+                    Toast.makeText(appContext, "Preparing stopped (${e.javaClass.simpleName}).", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                mainHandler.post {
+                    if (prepareToken.get() == run) {
+                        preparing = false
+                        onFinished(completed)
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    fun preparedParagraphs(): Int =
+        if (documentKey.isEmpty()) 0 else cache.count(cache.folder(documentKey, currentVariant()))
+
+    fun preparedBytes(): Long = if (documentKey.isEmpty()) 0L else cache.sizeOf(documentKey)
+
+    fun deletePrepared() {
+        if (documentKey.isNotEmpty()) cache.delete(documentKey)
+    }
+
+    fun cancelPrepare() {
+        prepareToken.incrementAndGet()
+        preparing = false
+    }
+
+    private fun createTrack(sampleRate: Int): AudioTrack {
+        val oneSecond = sampleRate * 2
+        val minimum = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        return AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -312,26 +534,24 @@ class Speaker(
             .setAudioFormat(
                 AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(audio.sampleRate)
+                    .setSampleRate(sampleRate)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setTransferMode(AudioTrack.MODE_STATIC)
-            .setBufferSizeInBytes(pcm.size * 2)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(maxOf(minimum, oneSecond))
             .build()
-        try {
-            track.write(pcm, 0, pcm.size)
-            track.playbackParams = track.playbackParams.setPitch(prefs.getFloat("pitch", 1f))
-            track.play()
-            val deadline = System.currentTimeMillis() + pcm.size * 1000L / audio.sampleRate + 1000L
-            while (token.get() == run && track.playbackHeadPosition < pcm.size &&
-                System.currentTimeMillis() < deadline
-            ) {
-                Thread.sleep(20)
-            }
-        } finally {
-            track.release()
-        }
+    }
+
+    /** Cuts the silence at both ends, keeping a short natural pause. Null if the piece is silent. */
+    private fun toPcm(audio: GeneratedAudio): ShortArray? {
+        val all = audio.samples
+        val first = all.indexOfFirst { abs(it) > 0.01f }
+        if (first < 0) return null
+        val last = all.indexOfLast { abs(it) > 0.01f }
+        val pad = audio.sampleRate / 12
+        val samples = all.copyOfRange(maxOf(0, first - pad / 2), minOf(all.size, last + pad))
+        return ShortArray(samples.size) { (samples[it].coerceIn(-1f, 1f) * 32767).toInt().toShort() }
     }
 
     private fun fallBack(run: Int, error: Throwable) {
