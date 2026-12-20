@@ -34,3 +34,17 @@ PDF parsing uses the free Apache-licensed PdfBox-Android library. The parser ext
 5. Extract the artifact ZIP and install `app-debug.apk` on your Android device.
 
 The workflow downloads the required Sherpa-ONNX AAR and Kokoro INT8 model before building. No API keys or GitHub secrets are required for the debug build. This project ZIP does not include a Gradle wrapper; the workflow provisions Gradle 8.10.2 in GitHub Actions. A local Android Studio build may require adding a compatible Gradle wrapper or using Android Studio's Gradle installation.
+
+## Changes in 0.3 (code review fixes)
+- Paragraphs in PDFs are now split by line spacing and indentation, and words broken by a hyphen at a line end are joined. Highlighting, tap-to-start and ±30 s are much finer than "one block per page".
+- Long paragraphs are cut at a sentence end or space, never in the middle of a word.
+- DOCX: text deleted with tracked changes is no longer read aloud; content controls are read; heading styles are found reliably.
+- EPUB: chapter files with spaces or accents in their names are no longer skipped; table cells are separated; images and fonts are not loaded into memory.
+- PDF: a blank page that only had a page number is no longer sent to OCR; large PDFs use temp files instead of memory.
+- Fixed a possible crash when starting the playback service with no document loaded, and a crash risk in the original-page viewer (recycled bitmap).
+- Library no longer reads every PDF on the main thread; theme switch highlight updates; "Prepare audio" reports when the service is not ready.
+- Pause now cuts the sound at once; Gradle memory raised to 4 GB; backups turned off (the voice model and saved audio are far too large to back up).
+
+## Background preparing (0.3)
+- **Smooth play** keeps preparing the first page while you use another app (for example a video). Audio focus is only taken when the page is ready, so the other app is not paused. If you have left the app by then, playback does not start; you get a "Ready to listen" notification with a Play button instead.
+- **Prepare audio** sends an "Audio is ready" notification for each finished document.
