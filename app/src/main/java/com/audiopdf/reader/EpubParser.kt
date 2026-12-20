@@ -1,5 +1,6 @@
 package com.audiopdf.reader
 
+import android.net.Uri
 import android.text.Html
 import org.w3c.dom.Element
 import java.io.ByteArrayInputStream
@@ -57,7 +58,7 @@ class EpubParser : DocumentParser {
                         current.title = heading
                     }
                 } else {
-                    block.text.chunked(2500).forEach { current.sentences += Sentence(it) }
+                    splitText(block.text).forEach { current.sentences += Sentence(it) }
                 }
             }
         }
@@ -79,7 +80,10 @@ class EpubParser : DocumentParser {
             var entry = zip.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory) {
-                    map[entry.name.trimStart('/')] = zip.readBytes()
+                    val name = entry.name.trimStart('/')
+                    // Skip images, fonts and audio: they are never read and can use a lot of memory.
+                    val ext = name.substringAfterLast('.', "").lowercase()
+                    if (name == "META-INF/container.xml" || ext in TEXT_EXTENSIONS) map[name] = zip.readBytes()
                 }
                 zip.closeEntry()
                 entry = zip.nextEntry
@@ -134,7 +138,8 @@ class EpubParser : DocumentParser {
     }
 
     private fun resolvePath(baseDir: String, href: String): String {
-        val cleanHref = href.substringBefore('#').trimStart('/')
+        // Links in the package file are URL-encoded ("My%20Chapter.xhtml").
+        val cleanHref = Uri.decode(href.substringBefore('#')).trimStart('/')
         if (baseDir.isEmpty()) return cleanHref
         val parts = (baseDir.split('/') + cleanHref.split('/')).filter { it.isNotEmpty() }
         val normalized = ArrayDeque<String>()
@@ -152,6 +157,7 @@ class EpubParser : DocumentParser {
         val cleaned = rawHtml
             .replace(Regex("(?is)<(script|style|head|svg|noscript)[^>]*>.*?</\\1>"), " ")
             .replace(Regex("(?is)<img\\b[^>]*>"), " ")
+            .replace(Regex("(?i)</t[dh]>"), ", ") // keep table cells apart
 
         val blockRegex = Regex(
             "(?is)<(h[1-6]|p|li|blockquote|tr)\\b[^>]*>(.*?)</\\1>"
@@ -181,6 +187,10 @@ class EpubParser : DocumentParser {
             }
         }
         return blocks
+    }
+
+    private companion object {
+        val TEXT_EXTENSIONS = setOf("xml", "opf", "xhtml", "html", "htm", "ncx")
     }
 
     private data class OpfPackage(

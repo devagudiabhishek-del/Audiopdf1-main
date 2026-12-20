@@ -77,6 +77,7 @@ class PlaybackService : Service() {
     private var documentTitle: String = ""
     private var documentFile: String = ""
     private var resumeOnFocusGain = false
+    private var startedVisible = true
 
     private var preparing = false
     private var preparingTitle = ""
@@ -154,6 +155,16 @@ class PlaybackService : Service() {
                 }
             }
         }
+        speaker.onGateReady = {
+            if (startedVisible && !appVisible) {
+                // Started inside the app, but the user has gone to another app: do not interrupt it.
+                notifyReady("Ready to listen", documentTitle.ifBlank { "AudioPDF" }, withPlay = true)
+                false
+            } else {
+                AudioManagerCompat.requestAudioFocus(audioManager, focusRequest) ==
+                    AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
+        }
         speaker.onPageProgress = { active, percent -> _pageProgress.value = if (active) percent else -1 }
         speechRate = getSharedPreferences("audiopdf_prefs", Context.MODE_PRIVATE).getFloat("speech_rate", 1f).coerceIn(0.5f, 2f)
         speaker.setSpeechRate(speechRate)
@@ -177,6 +188,18 @@ class PlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == null) {
+            // Started with startForegroundService(): Android kills the app if no notification
+            // is shown within a few seconds, even when there is nothing to play.
+            promoteToForeground()
+            if (!isPlaying && !preparing) {
+                val nothingLoaded = sentences.isEmpty()
+                ServiceCompat.stopForeground(
+                    this, if (nothingLoaded) ServiceCompat.STOP_FOREGROUND_REMOVE else ServiceCompat.STOP_FOREGROUND_DETACH
+                )
+                if (nothingLoaded) stopSelf()
+            }
+        }
         when (intent?.action) {
             ACTION_PLAY -> playFrom(currentIndex)
             ACTION_PAUSE -> pause()
@@ -228,7 +251,13 @@ class PlaybackService : Service() {
         resumeOnFocusGain = false
         // Go to the foreground first: Android 15 only grants audio focus to foreground apps and services.
         promoteToForeground()
-        if (AudioManagerCompat.requestAudioFocus(audioManager, focusRequest) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+        startedVisible = appVisible
+        getSystemService(NotificationManager::class.java).cancel(READY_NOTIFICATION_ID)
+        // With Smooth play the first page is made before any sound, so focus is taken only when
+        // it is ready. Other apps (a video, for example) keep playing while it is prepared.
+        if (!speaker.usesSmoothGate() &&
+            AudioManagerCompat.requestAudioFocus(audioManager, focusRequest) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        ) {
             // Refused, for example during a phone call.
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
             return
@@ -427,7 +456,10 @@ class PlaybackService : Service() {
         val last = _prepare.value[job.file]
         val total = last?.total ?: 0
         publish(job.file, PrepareUiState(job.file, false, if (completed) total else (last?.done ?: 0), total, completed))
-        if (completed) Toast.makeText(this, "Audio is ready: ${job.title}", Toast.LENGTH_LONG).show()
+        if (completed) {
+            Toast.makeText(this, "Audio is ready: ${job.title}", Toast.LENGTH_LONG).show()
+            notifyReady("Audio is ready", job.title, withPlay = false, id = READY_NOTIFICATION_ID + 1 + (job.file.hashCode() and 0xFFFF))
+        }
         currentJob = null
         startNextPreparing()
     }
@@ -657,7 +689,37 @@ class PlaybackService : Service() {
             description = "Controls for reading documents aloud in the background"
             setShowBadge(false)
         }
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(channel)
+        // A normal-priority channel so that "ready" is seen and heard while another app is open.
+        nm.createNotificationChannel(
+            NotificationChannel(READY_CHANNEL_ID, "AudioPDF Ready", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "Tells you when audio has finished preparing"
+            }
+        )
+    }
+
+    private fun notifyReady(title: String, text: String, withPlay: Boolean, id: Int = READY_NOTIFICATION_ID) {
+        val openApp = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = NotificationCompat.Builder(this, READY_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(openApp)
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+        if (withPlay) builder.addAction(android.R.drawable.ic_media_play, "Play", servicePendingIntent(ACTION_PLAY, 2))
+        try {
+            getSystemService(NotificationManager::class.java).notify(id, builder.build())
+        } catch (_: SecurityException) {
+            // Notification permission was refused.
+        }
     }
 
     private fun acquireWakeLock() {
@@ -690,6 +752,11 @@ class PlaybackService : Service() {
     companion object {
         private const val CHANNEL_ID = "audiopdf_playback"
         private const val NOTIFICATION_ID = 1001
+        private const val READY_CHANNEL_ID = "audiopdf_ready"
+        private const val READY_NOTIFICATION_ID = 1002
+
+        /** True while the app screen is showing; set by MainActivity. */
+        @Volatile var appVisible = false
 
         const val ACTION_PLAY = "com.audiopdf.reader.action.PLAY"
         const val ACTION_PAUSE = "com.audiopdf.reader.action.PAUSE"

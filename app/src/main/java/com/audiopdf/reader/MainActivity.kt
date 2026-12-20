@@ -196,6 +196,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        PlaybackService.appVisible = true
+    }
+
+    override fun onStop() {
+        PlaybackService.appVisible = false
+        super.onStop()
+    }
+
     override fun onDestroy() {
         if (serviceBound) {
             unbindService(connection)
@@ -454,9 +464,14 @@ class MainActivity : ComponentActivity() {
                     }
                     if (prepareOnly) {
                         // Stay in the library: the audio is made in the background, one document after another.
-                        PlaybackService.start(this@MainActivity)
-                        playbackService?.queuePreparing(file.name, document.title, allSentences)
-                        message = "Added $docTitle to preparing audio."
+                        val service = playbackService
+                        if (service == null) {
+                            message = "The audio service is not ready yet. Try again in a moment."
+                        } else {
+                            PlaybackService.start(this@MainActivity)
+                            service.queuePreparing(file.name, document.title, allSentences)
+                            message = "Added $docTitle to preparing audio."
+                        }
                     } else {
                         playbackService?.loadDocument(file.name, document.title, allSentences, resumeIndex)
                         openFile = file
@@ -554,10 +569,13 @@ class MainActivity : ComponentActivity() {
                     itemsIndexed(visibleFiles) { _, file ->
                         val savedPos = loadResumeIndex(file.name)
                         val prep = prepareStates[file.name] ?: PrepareUiState()
-                        val pages = remember(file.name) {
-                            if (!file.extension.equals("pdf", true)) 0 else try {
-                                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd -> PdfRenderer(fd).use { it.pageCount } }
-                            } catch (_: Exception) { 0 }
+                        // Counted off the main thread so a long library does not freeze scrolling.
+                        val pages by produceState(0, file.name) {
+                            value = if (!file.extension.equals("pdf", true)) 0 else withContext(Dispatchers.IO) {
+                                try {
+                                    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd -> PdfRenderer(fd).use { it.pageCount } }
+                                } catch (_: Exception) { 0 }
+                            }
                         }
                         Row(
                             Modifier
@@ -1032,7 +1050,8 @@ class MainActivity : ComponentActivity() {
                                     readerFontSize = sizes[it]; prefs.edit().putInt("reader_font_size", sizes[it]).apply()
                                 }
                                 Text("Appearance")
-                                Segmented(listOf("System", "Light", "Dark"), prefs.getInt("theme_choice", -1) + 1) { onTheme(it - 1) }
+                                var themePick by remember { mutableIntStateOf(prefs.getInt("theme_choice", -1) + 1) }
+                                Segmented(listOf("System", "Light", "Dark"), themePick) { themePick = it; onTheme(it - 1) }
                                 listOf("skip_numbers" to "Skip paragraph numbers", "skip_captions" to "Skip figure and table captions").forEach { (key, label) ->
                                     var on by remember { mutableStateOf(prefs.getBoolean(key, false)) }
                                     SwitchRow(label, on) { on = it; prefs.edit().putBoolean(key, it).apply() }
@@ -1237,13 +1256,6 @@ class MainActivity : ComponentActivity() {
         var offset by remember { mutableStateOf(Offset.Zero) }
         var containerSize by remember { mutableStateOf(IntSize.Zero) }
 
-        DisposableEffect(Unit) {
-            onDispose {
-                renderedBitmap?.recycle()
-                renderedBitmap = null
-            }
-        }
-
         LaunchedEffect(file, pageNumber) {
             rendering = true
             renderError = null
@@ -1277,9 +1289,8 @@ class MainActivity : ComponentActivity() {
                 if (clampedPage != pageNumber) pageNumber = clampedPage
                 sliderPage = pageNumber.toFloat()
                 onPageChanged(pageNumber)
-                val previous = renderedBitmap
+                // Not recycled by hand: the old page may still be on screen for one more frame.
                 renderedBitmap = bmp
-                previous?.recycle()
             } catch (e: Exception) {
                 renderError = e.message ?: "Unable to render this PDF page."
             } finally {

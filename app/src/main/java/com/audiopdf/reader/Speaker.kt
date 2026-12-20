@@ -95,6 +95,15 @@ class Speaker(
     @Volatile var preparing: Boolean = false
         private set
 
+    /**
+     * Called once "Smooth play" has the first page ready. Return false to stay paused
+     * (for example when the user has left the app and should be told with a notification).
+     */
+    var onGateReady: (() -> Boolean)? = null
+
+    /** True when playback first prepares a page ("Smooth play" on, neural voice). */
+    fun usesSmoothGate(): Boolean = prefs.getBoolean("smooth_play", false) && usingNeural
+
     /** Progress of "Smooth play" getting the first page ready: (active, percent). */
     var onPageProgress: ((active: Boolean, percent: Int) -> Unit)? = null
 
@@ -310,6 +319,15 @@ class Speaker(
                         Thread.sleep(100)
                     }
                     mainHandler.post { if (!stale()) onPageProgress?.invoke(false, 0) }
+                    if (!stale() && onGateReady?.invoke() == false) {
+                        // Page is ready but the user is elsewhere: stay paused, the sound is saved.
+                        token.incrementAndGet()
+                        mainHandler.post {
+                            playing = false
+                            onStateChanged(index, false)
+                        }
+                        return@thread
+                    }
                 }
 
                 val marks = ArrayDeque<Pair<Long, Int>>() // first frame of a piece, sentence index
@@ -380,8 +398,9 @@ class Speaker(
             } catch (e: Throwable) {
                 fallBack(run, e)
             } finally {
-                liveTrack = null
-                try { track?.stop() } catch (_: Throwable) {}
+                if (liveTrack === track) liveTrack = null // a newer run may already own it
+                // stop() would let a streaming track play out its buffer; pause + flush cuts it at once.
+                try { track?.pause(); track?.flush() } catch (_: Throwable) {}
                 track?.release()
             }
         }

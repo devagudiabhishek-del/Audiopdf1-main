@@ -11,6 +11,7 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
@@ -54,9 +55,10 @@ class PdfParser(private val applicationContext: Context) : DocumentParser {
             throw IOException("Unable to open this PDF. It may be damaged or password protected.", e)
         }
 
-        val (totalPages, lines) = extractSelectableLines(pdf)
-        val linesByPage = lines.groupBy { it.page }
-        val pagesNeedingOcr = (1..totalPages).filter { linesByPage[it].isNullOrEmpty() }
+        val (totalPages, lines, textPages) = extractSelectableLines(pdf)
+        // Only pages that never had text are scanned. A page left empty after removing its page
+        // number or header is blank, not an image.
+        val pagesNeedingOcr = (1..totalPages).filter { it !in textPages }
 
         val ocrByPage = if (pagesNeedingOcr.isEmpty()) {
             emptyMap()
@@ -82,14 +84,13 @@ class PdfParser(private val applicationContext: Context) : DocumentParser {
     ): Document {
         PDFBoxResourceLoader.init(applicationContext)
         val pdf = try {
-            PDDocument.load(file)
+            PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly())
         } catch (e: Exception) {
             throw IOException("Unable to open this PDF. It may be damaged or password protected.", e)
         }
 
-        val (totalPages, lines) = extractSelectableLines(pdf)
-        val linesByPage = lines.groupBy { it.page }
-        val pagesNeedingOcr = (1..totalPages).filter { linesByPage[it].isNullOrEmpty() }
+        val (totalPages, lines, textPages) = extractSelectableLines(pdf)
+        val pagesNeedingOcr = (1..totalPages).filter { it !in textPages }
 
         val ocrByPage = if (pagesNeedingOcr.isEmpty()) {
             emptyMap()
@@ -103,7 +104,7 @@ class PdfParser(private val applicationContext: Context) : DocumentParser {
         return buildDocument(title, totalPages, lines, ocrByPage)
     }
 
-    private fun extractSelectableLines(pdf: PDDocument): Pair<Int, List<PositionedLine>> {
+    private fun extractSelectableLines(pdf: PDDocument): Triple<Int, List<PositionedLine>, Set<Int>> {
         return pdf.use { document ->
             val totalPages = document.numberOfPages
             if (totalPages <= 0) {
@@ -119,7 +120,7 @@ class PdfParser(private val applicationContext: Context) : DocumentParser {
                 .map { it.copy(text = it.text.trim()) }
                 .filter { it.text.isNotBlank() }
 
-            totalPages to removeHeadersAndFooters(lines)
+            Triple(totalPages, removeHeadersAndFooters(lines), lines.map { it.page }.toSet())
         }
     }
 
@@ -263,10 +264,17 @@ class PdfParser(private val applicationContext: Context) : DocumentParser {
             val text = paragraph.toString().trim()
             if (text.isNotEmpty()) {
                 // Keep utterances below Android TTS's practical utterance limit.
-                text.chunked(2500).forEach { current.sentences += Sentence(it, paragraphPage) }
+                splitText(text).forEach { current.sentences += Sentence(it, paragraphPage) }
             }
             paragraph = StringBuilder()
         }
+
+        // Normal distance between two lines, used to spot the larger gap between paragraphs.
+        val pitches = lines.zipWithNext()
+            .filter { (a, b) -> a.page == b.page && b.y - a.y > 0f && b.y - a.y < typicalFont * 3f }
+            .map { (a, b) -> b.y - a.y }.sorted()
+        val linePitch = if (pitches.isEmpty()) typicalFont * 1.2f else pitches[pitches.size / 2]
+        var prev: PositionedLine? = null
 
         for (pageNum in 1..totalPages) {
             val pageLines = linesByPage[pageNum].orEmpty()
@@ -294,18 +302,31 @@ class PdfParser(private val applicationContext: Context) : DocumentParser {
                             current.sentences += Sentence(cells.joinToString(", "), line.page)
                         }
                         else -> {
-                            if (paragraph.isNotEmpty()) paragraph.append(' ')
-                            else paragraphPage = line.page
-                            paragraph.append(raw.replace(Regex("\\s+"), " "))
+                            val before = prev
+                            val newParagraph = paragraph.isNotEmpty() && before != null && before.page == line.page && (
+                                line.y - before.y > linePitch * 1.45f ||
+                                    (line.x - before.x > line.fontSize * 0.8f && before.text.last() in ".!?:\"\u201D\u2019")
+                                )
+                            if (newParagraph) flushParagraph()
+                            val piece = raw.replace(Regex("\\s+"), " ")
+                            if (paragraph.isNotEmpty()) {
+                                // Join words that were split by a hyphen at the end of a line.
+                                if (paragraph.length >= 2 && paragraph.last() == '-' &&
+                                    paragraph[paragraph.length - 2].isLetter() && piece.firstOrNull()?.isLowerCase() == true
+                                ) paragraph.setLength(paragraph.length - 1)
+                                else paragraph.append(' ')
+                            } else paragraphPage = line.page
+                            paragraph.append(piece)
                         }
                     }
+                    prev = line
                 }
             } else {
                 val ocrBlocks = ocrByPage[pageNum].orEmpty()
                 if (ocrBlocks.isNotEmpty()) {
                     flushParagraph()
                     for (blockText in ocrBlocks) {
-                        blockText.chunked(2500).forEach { chunk ->
+                        splitText(blockText).forEach { chunk ->
                             current.sentences += Sentence(chunk, pageNum)
                         }
                     }
@@ -341,7 +362,9 @@ class PdfParser(private val applicationContext: Context) : DocumentParser {
         val page: Int,
         val fontSize: Float,
         val cells: List<String>,
-        val hasColumnGaps: Boolean
+        val hasColumnGaps: Boolean,
+        val x: Float = 0f,
+        val y: Float = 0f
     )
 
     private class ChapterBuilder(var title: String) {
@@ -355,6 +378,8 @@ class PdfParser(private val applicationContext: Context) : DocumentParser {
         private var maxFont = 0f
         private var previousEnd = Float.NaN
         private var wideGap = false
+        private var firstX = Float.NaN
+        private var firstY = 0f
 
         override fun writeString(text: String, textPositions: MutableList<TextPosition>) {
             for (position in textPositions) {
@@ -362,6 +387,10 @@ class PdfParser(private val applicationContext: Context) : DocumentParser {
                 val x = position.xDirAdj
                 val width = position.widthDirAdj
                 val font = max(1f, position.fontSizeInPt)
+                if (firstX.isNaN()) {
+                    firstX = x
+                    firstY = position.yDirAdj
+                }
 
                 if (previousEnd.isFinite() && x - previousEnd > max(5f, font * 1.35f)) {
                     currentCells += StringBuilder()
@@ -399,7 +428,9 @@ class PdfParser(private val applicationContext: Context) : DocumentParser {
                     currentPageNo,
                     maxFont,
                     cellValues.ifEmpty { listOf(text) },
-                    wideGap && cellValues.size >= 2
+                    wideGap && cellValues.size >= 2,
+                    if (firstX.isNaN()) 0f else firstX,
+                    firstY
                 )
             }
             currentText = StringBuilder()
@@ -407,6 +438,8 @@ class PdfParser(private val applicationContext: Context) : DocumentParser {
             maxFont = 0f
             previousEnd = Float.NaN
             wideGap = false
+            firstX = Float.NaN
+            firstY = 0f
         }
     }
 }

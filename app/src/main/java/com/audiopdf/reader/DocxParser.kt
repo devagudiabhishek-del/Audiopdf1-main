@@ -34,11 +34,20 @@ class DocxParser : DocumentParser {
         var current = ChapterBuilder(baseTitle)
         chapters += current
 
-        val children = body.childNodes
-        for (i in 0 until children.length) {
-            val node = children.item(i)
-            if (node.nodeType != Node.ELEMENT_NODE) continue
-            val element = node as Element
+        // Unwrap content controls (sdt) so their paragraphs are read too.
+        val blocks = mutableListOf<Element>()
+        fun collect(parent: Node) {
+            val kids = parent.childNodes
+            for (i in 0 until kids.length) {
+                val n = kids.item(i)
+                if (n.nodeType != Node.ELEMENT_NODE) continue
+                val e = n as Element
+                if (e.localName == "sdt" || e.localName == "sdtContent" || e.localName == "customXml") collect(e)
+                else blocks += e
+            }
+        }
+        collect(body)
+        for (element in blocks) {
             when (element.localName) {
                 "p" -> {
                     val text = extractParagraphText(element)
@@ -52,12 +61,12 @@ class DocxParser : DocumentParser {
                             current.title = heading
                         }
                     } else {
-                        text.chunked(2500).forEach { current.sentences += Sentence(it) }
+                        splitText(text).forEach { current.sentences += Sentence(it) }
                     }
                 }
                 "tbl" -> {
                     extractTableRows(element).forEach { rowText ->
-                        rowText.chunked(2500).forEach { current.sentences += Sentence(it) }
+                        splitText(rowText).forEach { current.sentences += Sentence(it) }
                     }
                 }
             }
@@ -92,9 +101,7 @@ class DocxParser : DocumentParser {
         if (text.length > 140) return false
         val pPr = firstChildByLocalName(paragraph, "pPr") ?: return false
         val pStyle = firstChildByLocalName(pPr, "pStyle")
-        val styleVal = pStyle?.getAttributeNS("*", "val")
-            ?.ifBlank { pStyle.getAttribute("w:val") }
-            .orEmpty()
+        val styleVal = attr(pStyle, "val")
         if (styleVal.startsWith("Heading", ignoreCase = true) ||
             styleVal.equals("Title", ignoreCase = true) ||
             styleVal.equals("Subtitle", ignoreCase = true)
@@ -116,7 +123,9 @@ class DocxParser : DocumentParser {
         when (el.localName) {
             // Skip embedded images/drawings
             "drawing", "pict", "object" -> return
-            "t", "delText" -> sb.append(el.textContent)
+            // Text removed with tracked changes must not be read aloud.
+            "del", "moveFrom" -> return
+            "t" -> sb.append(el.textContent)
             "tab", "br", "cr" -> sb.append(' ')
             else -> {
                 val children = el.childNodes
@@ -159,6 +168,15 @@ class DocxParser : DocumentParser {
             if (cells.isNotEmpty()) rows += cells.joinToString(", ")
         }
         return rows
+    }
+
+    private fun attr(el: Element?, local: String): String {
+        val attrs = el?.attributes ?: return ""
+        for (i in 0 until attrs.length) {
+            val a = attrs.item(i)
+            if (a.localName == local || a.nodeName.substringAfter(':') == local) return a.nodeValue.orEmpty()
+        }
+        return ""
     }
 
     private fun firstChildByLocalName(parent: Element, localName: String): Element? {

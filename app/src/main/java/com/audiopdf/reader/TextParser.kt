@@ -7,7 +7,7 @@ object TextParser : DocumentParser {
             .split(Regex("\\r?\\n+"))
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-            .flatMap { line -> line.chunked(2500) }
+            .flatMap { line -> splitText(line) }
             .map { Sentence(it) }
 
         val docTitle = title.ifBlank { "Text" }
