@@ -12,6 +12,11 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.widget.MediaController
+import android.widget.VideoView
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -145,7 +150,9 @@ private fun TrashIcon(modifier: Modifier = Modifier, tint: ComposeColor = Materi
 }
 
 class MainActivity : ComponentActivity() {
-    private val supportedExtensions = setOf("txt", "pdf", "docx", "epub")
+    private val videoExtensions = setOf("mp4", "webm", "3gp", "mkv")
+    private val mediaExtensions = setOf("mp3", "m4a", "wav", "ogg", "aac", "flac") + videoExtensions
+    private val supportedExtensions = setOf("txt", "pdf", "docx", "epub") + mediaExtensions
     private var playbackService: PlaybackService? = null
     private var serviceBound = false
 
@@ -319,7 +326,17 @@ class MainActivity : ComponentActivity() {
             displayName?.endsWith(".docx", true) == true ||
                 mimeType == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> "docx"
             displayName?.endsWith(".epub", true) == true || mimeType == "application/epub+zip" -> "epub"
-            else -> throw IOException("Unsupported file type. Please select a PDF, DOCX, or EPUB file.")
+            else -> {
+                val nameExt = displayName?.substringAfterLast('.', "")?.lowercase().orEmpty()
+                when {
+                    nameExt in mediaExtensions -> nameExt
+                    mimeType == "audio/mpeg" -> "mp3"
+                    mimeType == "video/mp4" -> "mp4"
+                    mimeType.startsWith("audio/") -> "m4a"
+                    mimeType.startsWith("video/") -> "mp4"
+                    else -> throw IOException("Unsupported file type. Please select a PDF, DOCX, EPUB, MP3 or MP4 file.")
+                }
+            }
         }
 
         val rawName = displayName ?: "Imported-${System.currentTimeMillis()}.$inferredExt"
@@ -330,6 +347,69 @@ class MainActivity : ComponentActivity() {
             destination.outputStream().use { output -> input.copyTo(output) }
         } ?: throw IOException("The selected file could not be opened.")
         return destination
+    }
+
+    @Composable
+    private fun MediaPlayerScreen(file: File, onClose: () -> Unit) {
+        BackHandler { onClose() }
+        val isVideo = file.extension.lowercase() in videoExtensions
+        val posKey = "media_pos_${file.name}"
+        val holder = remember { arrayOfNulls<VideoView>(1) }
+        fun savePosition() {
+            val v = holder[0] ?: return
+            if (v.currentPosition > 0) prefs.edit().putInt(posKey, v.currentPosition).apply()
+        }
+        DisposableEffect(Unit) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_STOP) {
+                    holder[0]?.pause()
+                    savePosition()
+                }
+            }
+            lifecycle.addObserver(observer)
+            onDispose {
+                savePosition()
+                holder[0]?.stopPlayback()
+                lifecycle.removeObserver(observer)
+            }
+        }
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title(file),
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onClose) { Text("Close") }
+            }
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                if (!isVideo) Text("♪", fontSize = 96.sp, color = MaterialTheme.colorScheme.primary)
+                AndroidView(
+                    factory = { ctx ->
+                        VideoView(ctx).apply {
+                            val controller = MediaController(ctx)
+                            controller.setAnchorView(this)
+                            setMediaController(controller)
+                            setVideoPath(file.absolutePath)
+                            setOnPreparedListener { mp ->
+                                val saved = prefs.getInt(posKey, 0)
+                                if (saved > 0 && saved < mp.duration - 2000) seekTo(saved)
+                                start()
+                                if (!isVideo) post { controller.show(0) }
+                            }
+                            setOnCompletionListener { prefs.edit().remove(posKey).apply() }
+                            setOnErrorListener { _, _, _ ->
+                                android.widget.Toast.makeText(ctx, "This file could not be played.", android.widget.Toast.LENGTH_LONG).show()
+                                true
+                            }
+                            holder[0] = this
+                        }
+                    },
+                    modifier = if (isVideo) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height(120.dp).align(Alignment.BottomCenter)
+                )
+            }
+        }
     }
 
     private fun formatCountdown(totalSeconds: Long): String {
@@ -369,6 +449,7 @@ class MainActivity : ComponentActivity() {
         var files by remember { mutableStateOf(saved()) }
         var open by remember { mutableStateOf<Document?>(null) }
         var openFile by remember { mutableStateOf<File?>(null) }
+        var mediaFile by remember { mutableStateOf<File?>(null) }
         var importing by remember { mutableStateOf(false) }
         var openingTitle by remember { mutableStateOf<String?>(null) }
         var ocrProgress by remember { mutableStateOf<OcrProgress?>(null) }
@@ -435,6 +516,10 @@ class MainActivity : ComponentActivity() {
 
         fun openSavedFile(file: File, prepareOnly: Boolean = false) {
             if (openingTitle != null || importing) return
+            if (file.extension.lowercase() in mediaExtensions) {
+                mediaFile = file
+                return
+            }
             val docTitle = title(file)
             openingTitle = docTitle
             ocrProgress = null
@@ -490,7 +575,9 @@ class MainActivity : ComponentActivity() {
         }
 
         Column(Modifier.safeDrawingPadding().padding(16.dp)) {
-            if (open == null) {
+            if (mediaFile != null) {
+                MediaPlayerScreen(mediaFile!!) { mediaFile = null }
+            } else if (open == null) {
                 BackHandler(enabled = openingTitle != null) {
                     openJob?.cancel()
                 }
@@ -627,8 +714,10 @@ class MainActivity : ComponentActivity() {
                                         containerColor = ComposeColor(0xFF1B2838)
                                     ) {
                                         val preparingThis = prep.running || prep.waiting
+                                        val isMedia = file.extension.lowercase() in mediaExtensions
                                         val hasAudio = remember(menuOpen, prep.completed) { AudioCache(this@MainActivity).sizeOf(file.name) > 0 }
                                         DropdownMenuItem(text = { Text("Move to folder", fontSize = 18.sp, color = ComposeColor(0xFFE7ECF3)) }, onClick = { menuOpen = false; moveFile = file })
+                                        if (!isMedia) {
                                         DropdownMenuItem(
                                             text = {
                                                 Column {
@@ -653,18 +742,29 @@ class MainActivity : ComponentActivity() {
                                             }
                                         )
                                         DropdownMenuItem(
-                                            text = { Text(if (smoothPlay) "Smooth play: on" else "Smooth play: off", fontSize = 18.sp, color = ComposeColor(0xFFE7ECF3)) },
+                                            text = { Text(if (smoothPlay) "Smooth play: on (tap to turn off)" else "Smooth play: off (tap to prepare audio)", fontSize = 18.sp, color = ComposeColor(0xFFE7ECF3)) },
                                             onClick = {
                                                 menuOpen = false
                                                 smoothPlay = !smoothPlay
                                                 prefs.edit().putBoolean("smooth_play", smoothPlay).apply()
-                                                android.widget.Toast.makeText(
-                                                    this@MainActivity,
-                                                    if (smoothPlay) "Smooth play on: the first page is prepared before it starts" else "Smooth play off: starts at once",
-                                                    android.widget.Toast.LENGTH_SHORT
-                                                ).show()
+                                                if (smoothPlay && voiceId >= 0 && !preparingThis && !hasAudio) {
+                                                    // Turning it on makes the audio now, like "Prepare audio".
+                                                    // You can leave the app; a notification says when it is ready.
+                                                    openSavedFile(file, prepareOnly = true)
+                                                } else {
+                                                    android.widget.Toast.makeText(
+                                                        this@MainActivity,
+                                                        when {
+                                                            !smoothPlay -> "Smooth play off: starts at once"
+                                                            voiceId < 0 -> "Smooth play on. Choose the Adam voice in Settings to prepare audio."
+                                                            else -> "Smooth play on: this document's audio is already prepared or preparing"
+                                                        },
+                                                        android.widget.Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
                                             }
                                         )
+                                        }
                                         if (hasAudio) {
                                             DropdownMenuItem(text = { Text("Delete prepared audio", fontSize = 18.sp, color = ComposeColor(0xFFE7ECF3)) }, onClick = {
                                                 menuOpen = false
@@ -733,7 +833,9 @@ class MainActivity : ComponentActivity() {
                             arrayOf(
                                 "application/pdf",
                                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                                "application/epub+zip"
+                                "application/epub+zip",
+                                "audio/*",
+                                "video/*"
                             )
                         )
                     },
@@ -780,6 +882,27 @@ class MainActivity : ComponentActivity() {
                     } }, confirmButton = {}, dismissButton = { TextButton(onClick = { moveFile = null }) { Text("Cancel") } }
                 ) }
                 message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                // Progress of audio being prepared, always visible at the bottom of the library.
+                val active = prepareStates.values.filter { it.running || it.waiting }
+                if (active.isNotEmpty()) {
+                    Card(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            active.forEach { st ->
+                                val name = files.firstOrNull { it.name == st.file }?.let { title(it) } ?: st.file
+                                if (st.running) {
+                                    Text("Preparing audio: $name", style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                                    LinearProgressIndicator(
+                                        progress = { st.done.toFloat() / st.total.coerceAtLeast(1) },
+                                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 4.dp)
+                                    )
+                                    Text(percentText(st.done, st.total), style = MaterialTheme.typography.bodySmall)
+                                } else {
+                                    Text("Waiting in line: $name", style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
                 val doc = open!!
                 val currentFile = openFile
