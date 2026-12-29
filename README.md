@@ -48,3 +48,6 @@ The workflow downloads the required Sherpa-ONNX AAR and Kokoro INT8 model before
 ## Background preparing (0.3)
 - **Smooth play** keeps preparing the first page while you use another app (for example a video). Audio focus is only taken when the page is ready, so the other app is not paused. If you have left the app by then, playback does not start; you get a "Ready to listen" notification with a Play button instead.
 - **Prepare audio** sends an "Audio is ready" notification for each finished document.
+
+## Audio and video files (0.3)
+Import MP3, M4A, WAV, OGG, AAC, FLAC, MP4, WEBM, 3GP or MKV files like documents. Tapping one opens a built-in player with the system play/seek controls. It remembers where you stopped, and pauses when you leave the app.
